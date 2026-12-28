@@ -2,10 +2,10 @@
 streamlit
 requests
 python-dotenv
-opencv-python-headless
-av>=15.1.0
-joblib
 numpy
+joblib
 mediapipe
+av
 streamlit-webrtc
 gnani-vachana
+opencv-contrib-python-headless

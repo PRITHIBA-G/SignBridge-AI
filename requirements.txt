@@ -1,5 +1,4 @@
-
-streamlit
+]streamlit
 requests
 python-dotenv
 numpy
@@ -8,4 +7,4 @@ mediapipe
 av
 streamlit-webrtc
 gnani-vachana
-opencv-contrib-python-headless
+opencv-python-headless

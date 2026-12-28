@@ -2,3 +2,4 @@
 streamlit
 requests
 python-dotenv
+opencv-python-headless

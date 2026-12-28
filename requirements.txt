@@ -8,4 +8,4 @@ av
 streamlit-webrtc
 gnani-vachana
 opencv-contrib-python-headless
-scikit-learn
+scikit-learn==1.9.1

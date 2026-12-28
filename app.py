@@ -832,23 +832,23 @@ elif selected == "Sign Language to Text":
         # -----------------------------------------
         # WEBCAM
         # -----------------------------------------
-         ctx = webrtc_streamer(
-    key="signbridge-camera-test",
-    mode=WebRtcMode.SENDRECV,
-    video_processor_factory=SignProcessor,
-    media_stream_constraints={
-        "video": True,
-        "audio": False
-    },
-    rtc_configuration={
-        "iceServers": [
-            {
-                "urls": ["stun:stun.l.google.com:19302"]
-            }
-        ]
-    },
-    async_processing=True
-)
+        ctx = webrtc_streamer(
+             key="signbridge-camera-test",
+             mode=WebRtcMode.SENDRECV,
+             video_processor_factory=SignProcessor,
+             media_stream_constraints={
+                 "video": True,
+                 "audio": False
+         },
+         rtc_configuration={
+             "iceServers": [
+                {
+                    "urls": ["stun:stun.l.google.com:19302"]
+                }
+             ]
+         },
+         async_processing=True
+       )
       
 
         # -----------------------------------------

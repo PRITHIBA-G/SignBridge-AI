@@ -33,10 +33,12 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed"
 )
-
 load_dotenv()
 
-API_KEY = os.getenv("GNANI_API_KEY")
+try:
+    API_KEY = st.secrets["GNANI_API_KEY"]
+except Exception:
+    API_KEY = os.getenv("GNANI_API_KEY")
 
 STT_URL = "https://api.vachana.ai/stt/v3"
 

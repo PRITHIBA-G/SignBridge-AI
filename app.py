@@ -3,16 +3,22 @@ import streamlit as st
 import os
 import cv2
 import av
+import joblib
+import numpy as np
+import mediapipe as mp
 import requests
 import html
 import threading
 
 from dotenv import load_dotenv
+from collections import deque, Counter
 from streamlit_webrtc import (
     webrtc_streamer,
     WebRtcMode,
     VideoProcessorBase
 )
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 from gnani.tts import GnaniTTSClient, AudioConfig
 
 
@@ -29,9 +35,31 @@ st.set_page_config(
 
 load_dotenv()
 
-API_KEY = os.getenv("GNANI_API_KEY")
+# Read API keys from Streamlit Secrets or local .env
+
+try:
+    API_KEY = st.secrets.get(
+        "GNANI_API_KEY",
+        os.getenv("GNANI_API_KEY")
+    )
+
+    TURN_USERNAME = st.secrets.get(
+        "METERED_TURN_USERNAME", ""
+    )
+
+    TURN_PASSWORD = st.secrets.get(
+        "METERED_TURN_PASSWORD", ""
+    )
+
+except Exception:
+    API_KEY = os.getenv("GNANI_API_KEY")
+    TURN_USERNAME = ""
+    TURN_PASSWORD = ""
 
 STT_URL = "https://api.vachana.ai/stt/v3"
+
+MODEL_PATH = "signbridge_model.pkl"
+TASK_PATH = "hand_landmarker.task"
 
 LANGUAGES = {
     "Tamil": "ta-IN",
@@ -522,7 +550,7 @@ if selected == "Speech to Text":
 
             if not API_KEY:
 
-                st.error("API key missing. Please check your .env file.")
+                st.error("API key missing. Please check your Streamlit Secrets.")
 
             elif audio_file is None:
 
@@ -667,7 +695,7 @@ elif selected == "Text to Speech":
 
             if not API_KEY:
 
-                st.error("API key missing. Please check your .env file.")
+                st.error("API key missing. Please check your Streamlit Secrets.")
 
             elif not text_input.strip():
 
@@ -731,7 +759,6 @@ elif selected == "Text to Speech":
 
 # =====================================================
 # 8. SIGN LANGUAGE RECOGNITION
-# TEMPORARY WEBCAM TEST
 # =====================================================
 
 elif selected == "Sign Language to Text":
@@ -741,141 +768,477 @@ elif selected == "Sign Language to Text":
         st.markdown("## Sign Language Recognition")
 
         st.write(
-            "Test the live webcam connection before enabling AI gesture recognition."
+            "Recognize hand gestures through your webcam using your trained machine learning model."
         )
 
         st.divider()
 
-        # -----------------------------------------
-        # CAMERA PROCESSOR
-        # -----------------------------------------
+        if not os.path.exists(MODEL_PATH):
 
-        class SignProcessor(VideoProcessorBase):
+            st.error(f"Model file not found: {MODEL_PATH}")
 
-            def __init__(self):
+        elif not os.path.exists(TASK_PATH):
 
-                self.lock = threading.Lock()
+            st.error(f"MediaPipe task file not found: {TASK_PATH}")
 
-                self.prediction = "Camera test mode"
-                self.confidence = 0.0
-                self.status = "Webcam test"
-                self.error_message = None
+        else:
 
-            def recv(self, frame):
+            # -----------------------------------------
+            # FEATURE EXTRACTION
+            # -----------------------------------------
 
-                try:
+            def extract_features(frames):
 
-                    # Convert incoming frame to OpenCV format
-                    img = frame.to_ndarray(
-                        format="bgr24"
+                normalized_frames = []
+
+                for frame in frames:
+
+                    normalized = frame.copy()
+
+                    for hand in range(2):
+
+                        points = normalized[hand]
+
+                        if np.any(points):
+
+                            wrist = points[0].copy()
+
+                            points -= wrist
+
+                            scale = np.max(
+                                np.linalg.norm(
+                                    points[:, :2],
+                                    axis=1
+                                )
+                            )
+
+                            if scale > 0:
+                                points /= scale
+
+                    normalized_frames.append(
+                        normalized.flatten()
                     )
 
-                    # Mirror the camera image
+                features = np.array(normalized_frames)
+
+                return np.concatenate([
+                    np.mean(features, axis=0),
+                    np.std(features, axis=0)
+                ]).reshape(1, -1)
+
+            # -----------------------------------------
+            # LOAD MODEL
+            # -----------------------------------------
+
+            @st.cache_resource
+            def load_model():
+                return joblib.load(MODEL_PATH)
+
+            # -----------------------------------------
+            # MEDIAPIPE LANDMARKER
+            # -----------------------------------------
+
+            def create_landmarker():
+
+                base_options = python.BaseOptions(
+                    model_asset_path=TASK_PATH
+                )
+
+                options = vision.HandLandmarkerOptions(
+                    base_options=base_options,
+                    running_mode=vision.RunningMode.VIDEO,
+                    num_hands=2
+                )
+
+                return vision.HandLandmarker.create_from_options(options)
+
+            # -----------------------------------------
+            # CAMERA PROCESSOR
+            # -----------------------------------------
+
+            class SignProcessor(VideoProcessorBase):
+
+                def __init__(self):
+
+                    self.model = load_model()
+                    self.landmarker = create_landmarker()
+
+                    self.frame_buffer = deque(maxlen=30)
+                    self.prediction_buffer = deque(maxlen=12)
+
+                    self.frame_count = 0
+                    self.lock = threading.Lock()
+
+                    self.prediction = "Show a sign"
+                    self.confidence = 0.0
+                    self.status = "Waiting for sign"
+
+                    self.error_message = None
+
+                    self.last_candidate = None
+                    self.candidate_streak = 0
+
+                def recv(self, frame):
+
+                    img = frame.to_ndarray(format="bgr24")
                     img = cv2.flip(img, 1)
 
-                    # Display test message
-                    cv2.putText(
+                    rgb = cv2.cvtColor(
                         img,
-                        "Webcam Connected",
-                        (20, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.8,
-                        (0, 200, 120),
-                        2
+                        cv2.COLOR_BGR2RGB
                     )
 
-                    # Return the processed frame
+                    mp_image = mp.Image(
+                        image_format=mp.ImageFormat.SRGB,
+                        data=rgb
+                    )
+
+                    try:
+
+                        with self.lock:
+
+                            timestamp = self.frame_count * 33
+                            self.frame_count += 1
+
+                            result = self.landmarker.detect_for_video(
+                                mp_image,
+                                timestamp
+                            )
+
+                            detected_hands = result.hand_landmarks
+
+                            if not detected_hands:
+
+                                self.frame_buffer.clear()
+                                self.prediction_buffer.clear()
+
+                                self.last_candidate = None
+                                self.candidate_streak = 0
+
+                                self.prediction = "Show a sign"
+                                self.confidence = 0.0
+                                self.status = "Waiting for hand"
+
+                            else:
+
+                                hand_data = np.zeros(
+                                    (2, 21, 3),
+                                    dtype=np.float64
+                                )
+
+                                for i, hand in enumerate(
+                                    detected_hands[:2]
+                                ):
+
+                                    for j, landmark in enumerate(hand):
+
+                                        hand_data[i, j] = [
+                                            landmark.x,
+                                            landmark.y,
+                                            landmark.z
+                                        ]
+
+                                self.frame_buffer.append(hand_data)
+
+                                if len(self.frame_buffer) == 30:
+
+                                    features = extract_features(
+                                        list(self.frame_buffer)
+                                    )
+
+                                    raw_prediction = str(
+                                        self.model.predict(features)[0]
+                                    )
+
+                                    if hasattr(self.model, "predict_proba"):
+
+                                        probabilities = (
+                                            self.model.predict_proba(features)[0]
+                                        )
+
+                                        raw_confidence = float(
+                                            np.max(probabilities)
+                                        )
+
+                                    else:
+
+                                        raw_confidence = 0.0
+
+                                    self.prediction_buffer.append(
+                                        raw_prediction
+                                    )
+
+                                    if raw_prediction == self.last_candidate:
+
+                                        self.candidate_streak += 1
+
+                                    else:
+
+                                        self.last_candidate = raw_prediction
+                                        self.candidate_streak = 1
+
+                                    counts = Counter(
+                                        self.prediction_buffer
+                                    )
+
+                                    stable_prediction, votes = (
+                                        counts.most_common(1)[0]
+                                    )
+
+                                    if (
+                                        len(self.prediction_buffer) == 12
+                                        and votes >= 10
+                                        and self.candidate_streak >= 8
+                                    ):
+
+                                        if stable_prediction == raw_prediction:
+
+                                            self.prediction = stable_prediction
+                                            self.confidence = raw_confidence
+                                            self.status = "Recognized"
+
+                            # CAMERA OVERLAY
+
+                            if self.prediction != "Show a sign":
+
+                                display_text = (
+                                    f"Sign: {self.prediction}"
+                                )
+
+                            else:
+
+                                display_text = "Sign: Show a sign"
+
+                            cv2.putText(
+                                img,
+                                display_text,
+                                (20, 40),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.8,
+                                (0, 200, 120),
+                                2
+                            )
+
+                            cv2.putText(
+                                img,
+                                f"Confidence: {self.confidence:.2%}",
+                                (20, 80),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.7,
+                                (255, 255, 255),
+                                2
+                            )
+
+                            cv2.putText(
+                                img,
+                                f"Frames: {len(self.frame_buffer)}/30",
+                                (20, 120),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.6,
+                                (255, 255, 255),
+                                2
+                            )
+
+                    except Exception as e:
+
+                        with self.lock:
+                            self.error_message = str(e)
+
                     return av.VideoFrame.from_ndarray(
                         img,
                         format="bgr24"
                     )
 
-                except Exception as e:
+            # -----------------------------------------
+            # INSTRUCTIONS
+            # -----------------------------------------
 
-                    with self.lock:
-                        self.error_message = str(e)
+            st.markdown("### Live Recognition")
 
-                    raise
+            col1, col2 = st.columns(2)
 
-        # -----------------------------------------
-        # INSTRUCTIONS
-        # -----------------------------------------
+            with col1:
 
-        st.markdown("### Live Webcam Test")
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-
-            st.markdown("""
+                st.markdown("""
 <div class="info-card">
 <h4>01 / Enable Camera</h4>
 <p>Allow camera permission and start the live video stream.</p>
 </div>
 """, unsafe_allow_html=True)
 
-        with col2:
+            with col2:
 
-            st.markdown("""
+                st.markdown("""
 <div class="info-card">
-<h4>02 / Check Video</h4>
-<p>Your live webcam video should appear below.</p>
+<h4>02 / Show Gesture</h4>
+<p>Place your hand clearly inside the camera frame.</p>
 </div>
 """, unsafe_allow_html=True)
 
-        st.write("")
+            st.write("")
 
-        st.info(
-            "This is a temporary webcam test. AI sign recognition is disabled during this test."
-        )
+            st.info(
+                "Maintain good lighting and show gestures included in your trained model."
+            )
 
-        # -----------------------------------------
-        # WEBCAM
-        # -----------------------------------------
-        ctx = webrtc_streamer(
-             key="signbridge-camera-test",
-             mode=WebRtcMode.SENDRECV,
-             video_processor_factory=SignProcessor,
-             media_stream_constraints={
-                 "video": True,
-                 "audio": False
-         },
-         rtc_configuration={
-             "iceServers": [
-                {
-                    "urls": ["stun:stun.l.google.com:19302"]
-                }
-             ]
-         },
-         async_processing=True
-       )
-      
+            # -----------------------------------------
+            # METERED TURN CONFIGURATION
+            # -----------------------------------------
 
-        # -----------------------------------------
-        # CAMERA STATUS
-        # -----------------------------------------
+            rtc_configuration = {
+                "iceServers": [
+                    {
+                        "urls": "stun:stun.relay.metered.ca:80"
+                    }
+                ]
+            }
 
-        st.divider()
+            if TURN_USERNAME and TURN_PASSWORD:
 
-        st.markdown("### Camera Status")
+                rtc_configuration["iceServers"].extend([
+                    {
+                        "urls": "turn:asia.relay.metered.ca:80",
+                        "username": TURN_USERNAME,
+                        "credential": TURN_PASSWORD
+                    },
+                    {
+                        "urls": "turn:asia.relay.metered.ca:80?transport=tcp",
+                        "username": TURN_USERNAME,
+                        "credential": TURN_PASSWORD
+                    },
+                    {
+                        "urls": "turn:asia.relay.metered.ca:443",
+                        "username": TURN_USERNAME,
+                        "credential": TURN_PASSWORD
+                    },
+                    {
+                        "urls": "turns:asia.relay.metered.ca:443?transport=tcp",
+                        "username": TURN_USERNAME,
+                        "credential": TURN_PASSWORD
+                    }
+                ])
 
-        if ctx.state.playing:
+            else:
 
-            st.success("Webcam stream is running.")
+                st.warning(
+                    "Metered TURN credentials are missing. "
+                    "The webcam will try using STUN only."
+                )
 
-        else:
+            # -----------------------------------------
+            # WEBCAM
+            # -----------------------------------------
 
-            st.info("Click START to begin the webcam stream.")
+            ctx = webrtc_streamer(
+                key="signbridge-camera",
+                mode=WebRtcMode.SENDRECV,
+                video_processor_factory=SignProcessor,
+                media_stream_constraints={
+                    "video": True,
+                    "audio": False
+                },
+                rtc_configuration=rtc_configuration,
+                async_processing=True
+            )
 
-        processor = ctx.video_processor
+            # -----------------------------------------
+            # LIVE RECOGNITION RESULT
+            # -----------------------------------------
 
-        if processor is not None:
+            st.divider()
 
-            with processor.lock:
-                current_error = processor.error_message
+            st.markdown("### Recognition Result")
 
-            if current_error:
-                st.error(f"Camera error: {current_error}")
+            @st.fragment(run_every="500ms")
+            def live_recognition_result():
+
+                processor = ctx.video_processor
+
+                if ctx.state.playing and processor is not None:
+
+                    with processor.lock:
+
+                        current_prediction = str(
+                            processor.prediction
+                        )
+
+                        current_confidence = (
+                            processor.confidence
+                        )
+
+                        current_status = (
+                            processor.status
+                        )
+
+                        current_error = (
+                            processor.error_message
+                        )
+
+                    if current_error:
+
+                        st.error(
+                            f"Recognition error: {current_error}"
+                        )
+
+                    safe_prediction = html.escape(
+                        current_prediction
+                    )
+
+                    st.markdown(
+                        f"""<div class="result-card">
+<div class="result-label">RECOGNIZED SIGN</div>
+<div class="result-value">{safe_prediction}</div>
+</div>""",
+                        unsafe_allow_html=True
+                    )
+
+                    col1, col2 = st.columns(2)
+
+                    with col1:
+
+                        st.metric(
+                            "Recognition Confidence",
+                            f"{current_confidence:.2%}"
+                        )
+
+                    with col2:
+
+                        st.metric(
+                            "Recognition Status",
+                            current_status
+                        )
+
+                else:
+
+                    st.markdown(
+                        """<div class="result-card">
+<div class="result-label">RECOGNIZED SIGN</div>
+<div class="result-value">Show a sign</div>
+</div>""",
+                        unsafe_allow_html=True
+                    )
+
+                    col1, col2 = st.columns(2)
+
+                    with col1:
+
+                        st.metric(
+                            "Recognition Confidence",
+                            "0.00%"
+                        )
+
+                    with col2:
+
+                        st.metric(
+                            "Recognition Status",
+                            "Waiting for sign"
+                        )
+
+                    st.info(
+                        "Start the webcam to begin live recognition."
+                    )
+
+            live_recognition_result()
 
 
 # =====================================================
